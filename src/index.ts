@@ -2,6 +2,7 @@ import { Hono } from 'hono'
 import { cors } from 'hono/cors'
 import { authRoutes } from './routes/auth'
 import { oidcRoutes } from './routes/oidc'
+import { provisioningRoutes } from './routes/provisioning'
 import { getAuthPort, getBindHost, getJwtSecret, getAllowedOrigins, nodeEnv } from './config'
 import { resolveThrottleBackend } from './lib/ratelimit'
 import { authReadiness } from './lib/readiness'
@@ -57,6 +58,8 @@ app.get('/health/ready', async (c) => {
 })
 app.route('/auth', authRoutes)
 app.route('/oidc', oidcRoutes)
+// Internal S2S ledger only (shared-secret auth inside the router).
+app.route('/internal', provisioningRoutes)
 
 function bootConfig(): { port: number; hostname: string } {
   try {
