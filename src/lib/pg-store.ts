@@ -21,6 +21,14 @@
 import { createHash } from "node:crypto";
 import { SQL } from "bun";
 import { hashEqual, verifyPkceS256 } from "./crypto";
+import {
+  canTransition,
+  IllegalProvisionTransitionError,
+  isLedgerGuardError,
+  type ProvisionLedgerRow,
+  type ProvisioningLedgerStore,
+  type ProvisionState,
+} from "./provision-ledger";
 import type {
   GoogleStateStore,
   IdeRefreshRecord,
@@ -121,6 +129,24 @@ function isUniqueViolation(error: unknown): boolean {
   return /duplicate key|UNIQUE constraint failed/i.test(msg);
 }
 
+function provisionLedgerRowFromPgRow(row: PgRow | undefined): ProvisionLedgerRow | undefined {
+  if (row === undefined) return undefined;
+  return {
+    key: String(row["canonical_key"]),
+    authUserId: String(row["auth_user_id"]),
+    product: String(row["product"]) as ProvisionLedgerRow["product"],
+    state: String(row["state"]) as ProvisionState,
+    createdAt: Number(row["created_at"]),
+    updatedAt: Number(row["updated_at"]),
+  };
+}
+
+function requireProvisionLedgerRow(row: PgRow | undefined): ProvisionLedgerRow {
+  const mapped = provisionLedgerRowFromPgRow(row);
+  if (mapped === undefined) throw new Error("provisioning_ledger write returned no row");
+  return mapped;
+}
+
 function hashExchangeState(state: string): string {
   return createHash("sha256").update(state).digest("hex");
 }
@@ -144,6 +170,7 @@ export interface PgStores {
   readonly oidcStore: OidcStore;
   readonly productExchangeStore: ProductExchangeStore;
   readonly googleStateStore: GoogleStateStore;
+  readonly provisioningLedgerStore: ProvisioningLedgerStore;
   readonly purposeLedger: PurposeLedger;
   resetStoresForTests(): Promise<void>;
 }
@@ -519,6 +546,61 @@ function ideRefreshFromRow(row: PgRow | undefined): IdeRefreshRecord | undefined
     },
   };
 
+  const provisioningLedgerStore: ProvisioningLedgerStore = {
+    async find(authUserId, product): Promise<ProvisionLedgerRow | undefined> {
+      const rows = await conn.query<PgRow>(
+        "SELECT * FROM provisioning_ledger WHERE auth_user_id=$1 AND product=$2",
+        [authUserId, product],
+      );
+      return provisionLedgerRowFromPgRow(rows[0]);
+    },
+    async apply(input): Promise<ProvisionLedgerRow> {
+      const attempt = async (): Promise<ProvisionLedgerRow> => {
+        const now = Date.now();
+        return conn.transaction(async (tx) => {
+          const rows = await tx.query<PgRow>(
+            "SELECT * FROM provisioning_ledger WHERE auth_user_id=$1 AND product=$2 FOR UPDATE",
+            [input.authUserId, input.product],
+          );
+          const existing = rows[0];
+          if (existing === undefined) {
+            if (input.state !== "PENDING") {
+              throw new IllegalProvisionTransitionError("new ledger rows must start at PENDING");
+            }
+            const inserted = await tx.query<PgRow>(
+              "INSERT INTO provisioning_ledger (canonical_key,auth_user_id,product,state,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *",
+              [input.key, input.authUserId, input.product, input.state, now, now],
+            );
+            return requireProvisionLedgerRow(inserted[0]);
+          }
+          const from = String(existing["state"]) as ProvisionState;
+          // Idempotent same-state repeat: return the stored row unchanged
+          // (HTTP 200), never a 409. No UPDATE runs, so the trigger is not
+          // involved and updated_at stays as recorded.
+          if (from === input.state) return requireProvisionLedgerRow(existing);
+          if (!canTransition(from, input.state)) {
+            throw new IllegalProvisionTransitionError();
+          }
+          const updated = await tx.query<PgRow>(
+            "UPDATE provisioning_ledger SET state=$1,updated_at=$2 WHERE canonical_key=$3 AND state=$4 RETURNING *",
+            [input.state, now, input.key, from],
+          );
+          return requireProvisionLedgerRow(updated[0]);
+        });
+      };
+      try {
+        return await attempt();
+      } catch (error) {
+        if (error instanceof IllegalProvisionTransitionError) throw error;
+        // Two first-contact writers can race the insert; the loser re-reads
+        // the winner's row and applies its transition instead.
+        if (isUniqueViolation(error)) return attempt();
+        if (isLedgerGuardError(error)) throw new IllegalProvisionTransitionError();
+        throw error;
+      }
+    },
+  };
+
   const googleStateStore: GoogleStateStore = {
     async issue(state, nonce, exp): Promise<void> {
       await conn.query("DELETE FROM google_states WHERE expires_at <= $1", [Math.floor(Date.now() / 1000)]);
@@ -547,5 +629,5 @@ function ideRefreshFromRow(row: PgRow | undefined): IdeRefreshRecord | undefined
     await conn.query("DELETE FROM users");
   }
 
-  return { userStore, sessionStore, ideRefreshStore, oidcStore, productExchangeStore, googleStateStore, purposeLedger, resetStoresForTests };
+  return { userStore, sessionStore, ideRefreshStore, oidcStore, productExchangeStore, googleStateStore, provisioningLedgerStore, purposeLedger, resetStoresForTests };
 }

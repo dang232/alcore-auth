@@ -45,6 +45,14 @@ services:
       JWT_SECRET_KID: ${JWT_SECRET_KID:-}
       JWT_SECRET_PREVIOUS: ${JWT_SECRET_PREVIOUS:-}
       JWT_SECRET_PREVIOUS_KID: ${JWT_SECRET_PREVIOUS_KID:-}
+      # Internal S2S provisioning-ledger credentials (src/routes/provisioning.ts).
+      # Product-bound secrets authorize ONLY their own product; the shared
+      # value is the fallback only while a product's bound value is unset.
+      # REQUIRED-empty passthroughs: values come from the owner's host env,
+      # never from this file.
+      AUTH_PROVISION_SECRET: ${AUTH_PROVISION_SECRET:-}
+      AUTH_PROVISION_SECRET_TOKENPANEL: ${AUTH_PROVISION_SECRET_TOKENPANEL:-}
+      AUTH_PROVISION_SECRET_LIBRE: ${AUTH_PROVISION_SECRET_LIBRE:-}
       # F0 target topology: managed PostgreSQL for identity state.
       # sqlite (default, empty) keeps the file-backed fallback + auth-data
       # volume below (rollback path in docs/auth-postgres-cutover.md).

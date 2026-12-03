@@ -38,6 +38,16 @@ import type {
 } from "./auth-models";
 import { bunSqlConn, createPgStores, type PgConn, type PgStores } from "./pg-store";
 import { PROVISION_LEDGER_SQLITE_DDL } from "./provision-ledger-schema";
+import {
+  canTransition,
+  IllegalProvisionTransitionError,
+  isLedgerGuardError,
+  type ApplyProvisionStateInput,
+  type ProvisionLedgerRow,
+  type ProvisioningLedgerStore,
+  type ProvisionProduct,
+  type ProvisionState,
+} from "./provision-ledger";
 
 export type {
   GoogleStateStore,
@@ -589,6 +599,75 @@ const sqliteGoogleStateStore = {
   },
 };
 
+function provisionLedgerRowFromRow(row: Row | null): ProvisionLedgerRow | undefined {
+  if (row === null) return undefined;
+  return {
+    key: String(row["canonical_key"]),
+    authUserId: String(row["auth_user_id"]),
+    product: String(row["product"]) as ProvisionProduct,
+    state: String(row["state"]) as ProvisionState,
+    createdAt: Number(row["created_at"]),
+    updatedAt: Number(row["updated_at"]),
+  };
+}
+
+const sqliteProvisioningLedgerStore: ProvisioningLedgerStore = {
+  async find(authUserId: string, product: ProvisionProduct): Promise<ProvisionLedgerRow | undefined> {
+    return provisionLedgerRowFromRow(
+      db.query("SELECT * FROM provisioning_ledger WHERE auth_user_id=? AND product=?").get(authUserId, product) as Row | null,
+    );
+  },
+  async apply(input: ApplyProvisionStateInput): Promise<ProvisionLedgerRow> {
+    // The state machine is enforced here for a deterministic 409 (the SQLite
+    // trigger remains the second line of defence). Synchronous SQLite makes
+    // the select-then-write sequence atomic within this process.
+    const now = Date.now();
+    const existing = db.query(
+      "SELECT * FROM provisioning_ledger WHERE auth_user_id=? AND product=?",
+    ).get(input.authUserId, input.product) as Row | null;
+    if (existing === null) {
+      if (input.state !== "PENDING") {
+        throw new IllegalProvisionTransitionError("new ledger rows must start at PENDING");
+      }
+      try {
+        db.query(
+          "INSERT INTO provisioning_ledger (canonical_key,auth_user_id,product,state,created_at,updated_at) VALUES (?,?,?,?,?,?)",
+        ).run(input.key, input.authUserId, input.product, input.state, now, now);
+      } catch (error) {
+        if (isLedgerGuardError(error)) throw new IllegalProvisionTransitionError();
+        throw error;
+      }
+      return {
+        key: input.key, authUserId: input.authUserId, product: input.product,
+        state: input.state, createdAt: now, updatedAt: now,
+      };
+    }
+    const from = String(existing["state"]) as ProvisionState;
+    // Idempotent same-state repeat: return the stored row unchanged (HTTP
+    // 200), never a 409. No UPDATE runs, so updated_at stays as recorded.
+    if (from === input.state) {
+      const unchanged = provisionLedgerRowFromRow(existing);
+      if (unchanged === undefined) throw new IllegalProvisionTransitionError();
+      return unchanged;
+    }
+    if (!canTransition(from, input.state)) {
+      throw new IllegalProvisionTransitionError();
+    }
+    try {
+      db.query(
+        "UPDATE provisioning_ledger SET state=?,updated_at=? WHERE canonical_key=? AND state=?",
+      ).run(input.state, now, input.key, from);
+    } catch (error) {
+      if (isLedgerGuardError(error)) throw new IllegalProvisionTransitionError();
+      throw error;
+    }
+    const updated = db.query("SELECT * FROM provisioning_ledger WHERE canonical_key=?").get(input.key) as Row | null;
+    const row = provisionLedgerRowFromRow(updated);
+    if (row === undefined) throw new IllegalProvisionTransitionError();
+    return row;
+  },
+};
+
 function sqliteResetStoresForTests(): void {
   db.run("DELETE FROM ide_refresh_tokens");
   db.run("DELETE FROM provisioning_ledger");
@@ -785,6 +864,17 @@ export const googleStateStore: GoogleStateStore = {
     usePostgres()
       ? pgStores().googleStateStore.consume(state)
       : Promise.resolve(sqliteGoogleStateStore.consume(state)),
+};
+
+export const provisioningLedgerStore: ProvisioningLedgerStore = {
+  find: (authUserId, product) =>
+    usePostgres()
+      ? pgStores().provisioningLedgerStore.find(authUserId, product)
+      : Promise.resolve(sqliteProvisioningLedgerStore.find(authUserId, product)),
+  apply: (input) =>
+    usePostgres()
+      ? pgStores().provisioningLedgerStore.apply(input)
+      : Promise.resolve(sqliteProvisioningLedgerStore.apply(input)),
 };
 
 function randomHex(bytes: number): string {
