@@ -643,6 +643,13 @@ const sqliteProvisioningLedgerStore: ProvisioningLedgerStore = {
       };
     }
     const from = String(existing["state"]) as ProvisionState;
+    // Idempotent same-state repeat: return the stored row unchanged (HTTP
+    // 200), never a 409. No UPDATE runs, so updated_at stays as recorded.
+    if (from === input.state) {
+      const unchanged = provisionLedgerRowFromRow(existing);
+      if (unchanged === undefined) throw new IllegalProvisionTransitionError();
+      return unchanged;
+    }
     if (!canTransition(from, input.state)) {
       throw new IllegalProvisionTransitionError();
     }

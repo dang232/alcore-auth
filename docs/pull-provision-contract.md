@@ -184,9 +184,29 @@ without minting anything. Never a provision trigger by itself.
 `UNPROVISIONED` is stored NOWHERE: absence of a
 `(auth_user_id, product)` row in `provisioning_ledger` IS the state (todo 7
 guard: new rows must start at `PENDING`). Products treat "no row" as
-"first contact — run the idempotent pull", not as an error. Auth exposes no
-per-product state endpoint; provisioning states (`PENDING`/`PROVISIONED`/
-`FAILED`/`CONFLICT`) are written and read product-side (todos 11-13).
+"first contact — run the idempotent pull", not as an error. Auth exposes
+only the inbound S2S ledger endpoints below — no browser/product-facing
+per-entity state API. Provisioning states (`PENDING`/`PROVISIONED`/
+`FAILED`/`CONFLICT`) are reported by the owning product over that S2S
+surface (todos 10-13).
+
+## Internal ledger credentials (S2S write path)
+
+`POST/GET /internal/provisioning-ledger` is the only inbound S2S surface
+(Auth still makes no outbound call). Two per-product secrets plus one
+shared fallback:
+
+| Env | Scope |
+|-----|-------|
+| `AUTH_PROVISION_SECRET_TOKENPANEL` | TokenPanel only |
+| `AUTH_PROVISION_SECRET_LIBRE` | Libre only |
+| `AUTH_PROVISION_SECRET` | fallback for a product whose bound value is unset |
+
+A product-bound secret presented for the other product -> `401
+unauthorized`. The shared value is NOT accepted for a product while that
+product's bound value is set. A product with neither value configured
+fails closed. These are inbound credentials, not the forbidden push-client
+config above.
 
 ## Forbidden (review gate)
 

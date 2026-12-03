@@ -574,6 +574,10 @@ function ideRefreshFromRow(row: PgRow | undefined): IdeRefreshRecord | undefined
             return requireProvisionLedgerRow(inserted[0]);
           }
           const from = String(existing["state"]) as ProvisionState;
+          // Idempotent same-state repeat: return the stored row unchanged
+          // (HTTP 200), never a 409. No UPDATE runs, so the trigger is not
+          // involved and updated_at stays as recorded.
+          if (from === input.state) return requireProvisionLedgerRow(existing);
           if (!canTransition(from, input.state)) {
             throw new IllegalProvisionTransitionError();
           }
